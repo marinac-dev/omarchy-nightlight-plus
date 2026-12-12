@@ -1,0 +1,93 @@
+#!/bin/bash
+# Night light with an adjustable strength, for the marinac.nightlight bar widget,
+# keybindings, and the terminal.
+#
+#   nightlight toggle        on at the saved strength, or off
+#   nightlight on | off
+#   nightlight set <kelvin>  save a new strength (2500-5800) and turn on
+#   nightlight status        {"enabled":..,"temperature":..,"strength":..}
+
+set -u
+
+MIN=2500
+MAX=5800
+DEFAULT=4800
+OFF_TEMP=6500
+IDENTITY_TEMP=6000   # below this counts as on, matching Omarchy's own toggle
+
+STATE_DIR=${XDG_STATE_HOME:-$HOME/.local/state}/marinac.nightlight
+STATE_FILE=$STATE_DIR/temperature
+STATUS_FILE=$STATE_DIR/status.json   # watched by the bar widget
+
+current_temp() {
+  local output
+  output=$(hyprctl hyprsunset temperature 2>/dev/null) || return
+  [[ $output =~ [0-9]+ ]] && printf '%s\n' "${BASH_REMATCH[0]}"
+}
+
+saved_temp() {
+  local t
+  t=$(cat "$STATE_FILE" 2>/dev/null)
+  [[ $t =~ ^[0-9]+$ ]] && (( t >= MIN && t <= MAX )) && { echo "$t"; return; }
+  echo "$DEFAULT"
+}
+
+save_temp() {
+  mkdir -p "$STATE_DIR"
+  printf '%s\n' "$1" > "$STATE_FILE"
+}
+
+is_on() {
+  local t
+  t=$(current_temp)
+  [[ -n $t ]] && (( 10#$t < IDENTITY_TEMP ))
+}
+
+# Start hyprsunset if needed. A fresh one applies its own default at the end of
+# booting, so keep resending until the requested temperature sticks.
+apply() {
+  local target=$1 starting=false
+  if ! pgrep -u "$USER" -x hyprsunset >/dev/null; then
+    setsid uwsm-app -- hyprsunset >/dev/null 2>&1 &
+    starting=true
+  fi
+  for _ in {1..10}; do
+    hyprctl hyprsunset temperature "$target" >/dev/null 2>&1
+    [[ $starting == false && $(current_temp) == "$target" ]] && break
+    sleep 0.2
+    [[ $(current_temp) == "$target" ]] && break
+  done
+  # Even 6500K tints the screen, so off also restores the identity matrix
+  (( target == OFF_TEMP )) && hyprctl hyprsunset identity >/dev/null 2>&1
+  # Keep Omarchy's own night light state (menu, indicators) in step
+  omarchy-shell -q nightlight refresh
+  write_status
+}
+
+status_json() {
+  local t on
+  t=$(current_temp)
+  if is_on; then on=true; else on=false; fi
+  printf '{"enabled":%s,"temperature":%s,"strength":%s}\n' "$on" "${t:-null}" "$(saved_temp)"
+}
+
+write_status() {
+  mkdir -p "$STATE_DIR"
+  status_json > "$STATUS_FILE"
+}
+
+case ${1:-toggle} in
+  on) apply "$(saved_temp)" ;;
+  off) apply "$OFF_TEMP" ;;
+  toggle) if is_on; then apply "$OFF_TEMP"; else apply "$(saved_temp)"; fi ;;
+  set)
+    [[ ${2:-} =~ ^[0-9]+$ ]] || { echo "Usage: nightlight set <kelvin> ($MIN-$MAX)" >&2; exit 1; }
+    t=$(( ($2 + 50) / 100 * 100 ))
+    (( t < MIN )) && t=$MIN
+    (( t > MAX )) && t=$MAX
+    save_temp "$t"
+    apply "$t"
+    ;;
+  status) status_json ;;
+  *) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac

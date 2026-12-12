@@ -1,0 +1,9 @@
+{
+  "title": "Night light",
+  "strength": "Strength",
+  "mild": "Mild",
+  "strong": "Strong",
+  "kelvin": "%1K",
+  "tooltip.on": "Night light on (%1K)\nClick to turn off, right-click to adjust",
+  "tooltip.off": "Night light off\nClick to turn on, right-click to adjust"
+}

@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "marinac.nightlight",
+  "name": "Night Light+",
+  "version": "1.0.0",
+  "author": "marinac-dev",
+  "description": "Night light with an adjustable strength",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "Night Light+",
+    "description": "Click to turn night light on or off, right-click or scroll to set its strength",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
