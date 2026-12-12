@@ -1,23 +1,47 @@
 #!/bin/bash
-# Night light with an adjustable strength, for the marinac.nightlight bar widget,
-# keybindings, and the terminal.
+# Night Light+ from a terminal or a keybinding. The bar plugin's service runs
+# the schedule; this script changes its settings, which the service watches.
 #
-#   nightlight toggle        on at the saved strength, or off
-#   nightlight on | off
-#   nightlight set <kelvin>  save a new strength (2500-5800) and turn on
-#   nightlight status        {"enabled":..,"temperature":..,"strength":..}
+#   nightlight toggle | on | off     until the schedule next changes (or for good with no schedule)
+#   nightlight pause | resume        skip tonight's schedule, or go back to it
+#   nightlight set <kelvin>          warmth, 2500-5800 (turns night light on)
+#   nightlight dim <percent>         night brightness, 40-100
+#   nightlight schedule off | sun | times <HH:MM> <HH:MM>
+#   nightlight fade <minutes>        ease in and out over 0-120 minutes
+#   nightlight location <lat,lon> [name] | clear
+#   nightlight status
 
 set -u
 
 MIN=2500
 MAX=5800
-DEFAULT=4800
 OFF_TEMP=6500
 IDENTITY_TEMP=6000   # below this counts as on, matching Omarchy's own toggle
 
 STATE_DIR=${XDG_STATE_HOME:-$HOME/.local/state}/marinac.nightlight
-STATE_FILE=$STATE_DIR/temperature
-STATUS_FILE=$STATE_DIR/status.json   # watched by the bar widget
+SETTINGS=$STATE_DIR/settings.json
+
+die() { echo "nightlight: $*" >&2; exit 1; }
+usage() { sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-1}"; }
+
+command -v jq >/dev/null || die "jq is required"
+
+settings() {
+  if [[ -s $SETTINGS ]] && jq -e 'type == "object"' "$SETTINGS" >/dev/null 2>&1; then
+    cat "$SETTINGS"
+  else
+    echo '{}'
+  fi
+}
+
+# Apply a jq filter to the settings. Written in place, not renamed over, so the
+# bar service's file watch keeps following it.
+update() {
+  local next
+  mkdir -p "$STATE_DIR"
+  next=$(settings | jq "$@") || die "could not update settings"
+  printf '%s\n' "$next" > "$SETTINGS"
+}
 
 current_temp() {
   local output
@@ -25,16 +49,10 @@ current_temp() {
   [[ $output =~ [0-9]+ ]] && printf '%s\n' "${BASH_REMATCH[0]}"
 }
 
-saved_temp() {
-  local t
-  t=$(cat "$STATE_FILE" 2>/dev/null)
-  [[ $t =~ ^[0-9]+$ ]] && (( t >= MIN && t <= MAX )) && { echo "$t"; return; }
-  echo "$DEFAULT"
-}
-
-save_temp() {
-  mkdir -p "$STATE_DIR"
-  printf '%s\n' "$1" > "$STATE_FILE"
+current_gamma() {
+  local output
+  output=$(hyprctl hyprsunset gamma 2>/dev/null) || return
+  [[ $output =~ [0-9]+ ]] && printf '%s\n' "${BASH_REMATCH[0]}"
 }
 
 is_on() {
@@ -43,51 +61,106 @@ is_on() {
   [[ -n $t ]] && (( 10#$t < IDENTITY_TEMP ))
 }
 
-# Start hyprsunset if needed. A fresh one applies its own default at the end of
-# booting, so keep resending until the requested temperature sticks.
+# apply <kelvin|off> [gamma]: what the service calls. Starts hyprsunset when it
+# isn't running; a fresh one applies its own default at the end of booting, so
+# keep resending until the temperature sticks.
 apply() {
-  local target=$1 starting=false
+  local target=$1 gamma=${2:-100} starting=false temp
+  [[ $target == off ]] && temp=$OFF_TEMP || temp=$target
+  [[ $temp =~ ^[0-9]+$ && $gamma =~ ^[0-9]+$ ]] || die "apply needs a temperature and a gamma"
+
   if ! pgrep -u "$USER" -x hyprsunset >/dev/null; then
+    [[ $target == off ]] && return 0   # nothing running means nothing tinted
     setsid uwsm-app -- hyprsunset >/dev/null 2>&1 &
     starting=true
   fi
   for _ in {1..10}; do
-    hyprctl hyprsunset temperature "$target" >/dev/null 2>&1
-    [[ $starting == false && $(current_temp) == "$target" ]] && break
+    hyprctl hyprsunset temperature "$temp" >/dev/null 2>&1
+    [[ $starting == false && $(current_temp) == "$temp" ]] && break
     sleep 0.2
-    [[ $(current_temp) == "$target" ]] && break
+    [[ $(current_temp) == "$temp" ]] && break
   done
-  # Even 6500K tints the screen, so off also restores the identity matrix
-  (( target == OFF_TEMP )) && hyprctl hyprsunset identity >/dev/null 2>&1
+  # Even 6500K tints the screen, so off restores the identity matrix
+  if [[ $target == off ]]; then
+    hyprctl hyprsunset identity >/dev/null 2>&1
+    gamma=100
+  fi
+  hyprctl hyprsunset gamma "$gamma" >/dev/null 2>&1
   # Keep Omarchy's own night light state (menu, indicators) in step
   omarchy-shell -q nightlight refresh
-  write_status
 }
 
-status_json() {
-  local t on
-  t=$(current_temp)
-  if is_on; then on=true; else on=false; fi
-  printf '{"enabled":%s,"temperature":%s,"strength":%s}\n' "$on" "${t:-null}" "$(saved_temp)"
+# Turn on or off now; the service works out how long that lasts.
+set_state() {
+  local state=$1 s
+  update --arg state "$state" '.override = {state: $state, until: (if (.schedule // "off") == "off" then null else "auto" end)}'
+  s=$(settings)
+  if [[ $state == on ]]; then
+    apply "$(jq -r '.strength // 4800' <<<"$s")" "$(jq -r '.dim // 100' <<<"$s")"
+  else
+    apply off
+  fi
 }
 
-write_status() {
-  mkdir -p "$STATE_DIR"
-  status_json > "$STATUS_FILE"
+migrate() {
+  local old=$STATE_DIR/temperature t
+  [[ -f $old && ! -f $SETTINGS ]] || return 0
+  t=$(cat "$old" 2>/dev/null)
+  [[ $t =~ ^[0-9]+$ ]] && update --argjson t "$t" '.strength = $t'
+  rm -f "$old" "$STATE_DIR/status.json"
 }
+migrate
 
-case ${1:-toggle} in
-  on) apply "$(saved_temp)" ;;
-  off) apply "$OFF_TEMP" ;;
-  toggle) if is_on; then apply "$OFF_TEMP"; else apply "$(saved_temp)"; fi ;;
+case ${1:-} in
+  toggle) if is_on; then set_state off; else set_state on; fi ;;
+  on | off) set_state "$1" ;;
+  pause) update '.override = {state: "off", until: "auto"}'; apply off ;;
+  resume) update '.override = null' ;;
   set)
-    [[ ${2:-} =~ ^[0-9]+$ ]] || { echo "Usage: nightlight set <kelvin> ($MIN-$MAX)" >&2; exit 1; }
-    t=$(( ($2 + 50) / 100 * 100 ))
-    (( t < MIN )) && t=$MIN
-    (( t > MAX )) && t=$MAX
-    save_temp "$t"
-    apply "$t"
+    [[ ${2:-} =~ ^[0-9]+$ ]] || die "usage: nightlight set <kelvin> ($MIN-$MAX)"
+    t=$(( ($2 + 50) / 100 * 100 )); (( t < MIN )) && t=$MIN; (( t > MAX )) && t=$MAX
+    update --argjson t "$t" '.strength = $t'
+    set_state on
     ;;
-  status) status_json ;;
-  *) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  dim)
+    [[ ${2:-} =~ ^[0-9]+$ ]] || die "usage: nightlight dim <percent> (40-100)"
+    d=$2; (( d < 40 )) && d=40; (( d > 100 )) && d=100
+    update --argjson d "$d" '.dim = $d'
+    is_on && hyprctl hyprsunset gamma "$d" >/dev/null 2>&1
+    ;;
+  schedule)
+    case ${2:-} in
+      off | sun) update --arg m "$2" '.schedule = $m | .override = null' ;;
+      times)
+        [[ ${3:-} =~ ^([01]?[0-9]|2[0-3]):[0-5][0-9]$ && ${4:-} =~ ^([01]?[0-9]|2[0-3]):[0-5][0-9]$ ]] ||
+          die "usage: nightlight schedule times <HH:MM start> <HH:MM end>"
+        update --arg s "$3" --arg e "$4" '.schedule = "times" | .start = $s | .end = $e | .override = null'
+        ;;
+      *) die "usage: nightlight schedule off | sun | times <HH:MM> <HH:MM>" ;;
+    esac
+    ;;
+  fade)
+    [[ ${2:-} =~ ^[0-9]+$ ]] || die "usage: nightlight fade <minutes> (0-120)"
+    f=$2; (( f > 120 )) && f=120
+    update --argjson f "$f" '.fade = $f'
+    ;;
+  location)
+    if [[ ${2:-} == clear ]]; then
+      update 'del(.location)'
+    elif [[ ${2:-} =~ ^(-?[0-9]+(\.[0-9]+)?),(-?[0-9]+(\.[0-9]+)?)$ ]]; then
+      update --argjson lat "${BASH_REMATCH[1]}" --argjson lon "${BASH_REMATCH[3]}" --arg name "${3:-}" \
+        'if ($lat|fabs) <= 90 and ($lon|fabs) <= 180 then .location = {latitude: $lat, longitude: $lon, name: $name} else error("out of range") end' ||
+        die "latitude must be -90 to 90 and longitude -180 to 180"
+    else
+      die "usage: nightlight location <lat,lon> [name] | clear"
+    fi
+    ;;
+  status)
+    if is_on; then on=true; else on=false; fi
+    settings | jq -c --argjson on "$on" --arg t "$(current_temp)" --arg g "$(current_gamma)" \
+      '{enabled: $on, temperature: ($t | tonumber? // null), gamma: ($g | tonumber? // null)} + .'
+    ;;
+  apply) apply "${2:-}" "${3:-100}" ;;
+  -h | --help | help) usage 0 ;;
+  *) usage ;;
 esac

@@ -2,16 +2,24 @@
   "schemaVersion": 1,
   "id": "marinac.nightlight",
   "name": "Night Light+",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "author": "marinac-dev",
-  "description": "Night light with an adjustable strength",
-  "kinds": ["bar-widget"],
-  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "description": "Night light with adjustable warmth and brightness, a schedule by time or sunset, gradual fades, and pause until morning",
+  "kinds": [
+    "service",
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "service": "NightlightService.qml",
+    "barWidget": "BarWidget.qml"
+  },
   "barWidget": {
     "displayName": "Night Light+",
-    "description": "Click to turn night light on or off, right-click or scroll to set its strength",
+    "description": "Click to toggle night light; right-click for warmth, brightness, and schedule",
     "category": "Tools",
     "allowMultiple": false,
     "defaultSection": "right"
-  }
+  },
+  "license": "MIT",
+  "keepLoaded": true
 }

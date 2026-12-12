@@ -1,9 +1,9 @@
 import QtQuick
 import Quickshell
-import Quickshell.Io
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
+import "Model.js" as Model
 
 BarWidget {
   id: root
@@ -11,84 +11,43 @@ BarWidget {
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
-  // Kept in step with the `nightlight` script beside this file.
-  readonly property int minTemp: 2500
-  readonly property int maxTemp: 5800
-  readonly property int defaultTemp: 4800
+  // The plugin's own service (NightlightService.qml) runs the schedule; this is its face.
+  readonly property var service: bar && bar.shell ? bar.shell.serviceFor("marinac.nightlight") : null
+  readonly property var cfg: service ? service.settings : Model.normalize({})
+  readonly property var now: service ? service.current : null
+  readonly property bool isOn: service ? service.isOn : false
 
-  readonly property string script: Qt.resolvedUrl("nightlight").toString().replace(/^file:\/\//, "")
-  // Bar widgets don't get Omarchy's night light service, so the widget asks the
-  // script, and watches the status file the script writes.
-  property bool isOn: false
-
-  property int strength: defaultTemp      // saved temperature in kelvin
-  property int previewTemp: -1            // while dragging the slider
-  property int pendingPreview: -1
   property bool popupOpen: false
+  property int dragTemp: -1
+  property int dragDim: -1
 
   function close() { popupOpen = false }
 
-  function clampTemp(t) { return Math.max(minTemp, Math.min(maxTemp, Math.round(t / 100) * 100)) }
+  function clampTemp(t) { return Math.max(Model.MIN_TEMP, Math.min(Model.MAX_TEMP, Math.round(t / 100) * 100)) }
 
-  function refresh() {
-    if (!statusProbe.running) statusProbe.running = true
+  function timeText(ms) {
+    if (typeof ms !== "number") return ""
+    var date = new Date(ms)
+    var text = date.toLocaleTimeString(Qt.locale(Commons.I18n.formatLocale), Locale.ShortFormat)
+    // Past tomorrow, name the day too.
+    if (ms - Date.now() > 20 * 3600000)
+      text = date.toLocaleDateString(Qt.locale(Commons.I18n.formatLocale), "ddd") + " " + text
+    return text
   }
 
-  function toggle() { setOn(!root.isOn) }
-  function setOn(value) {
-    root.isOn = value
-    Quickshell.execDetached([script, value ? "on" : "off"])
-  }
-  function save(t) {
-    root.strength = clampTemp(t)
-    root.isOn = true
-    Quickshell.execDetached([script, "set", String(root.strength)])
-  }
-
-  function applyStatus(json) {
-    var status = null
-    try { status = JSON.parse(json) } catch (e) { return }
-    if (!status || typeof status !== "object") return
-    root.isOn = status.enabled === true
-    var t = parseInt(status.strength, 10)
-    if (!isNaN(t)) root.strength = root.clampTemp(t)
-  }
-
-  Component.onCompleted: refresh()
-
-  // The script rewrites this after every change it makes, which keeps every
-  // bar (one per monitor) in step without polling.
-  FileView {
-    path: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/marinac.nightlight/status.json"
-    watchChanges: true
-    printErrors: false
-    onLoaded: root.applyStatus(text())
-    onFileChanged: reload()
-  }
-
-  Process {
-    id: statusProbe
-    command: [root.script, "status"]
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: root.applyStatus(text)
-    }
-  }
-
-  // Live preview while dragging; only the latest value is sent, at most every 60ms.
-  function preview(t) {
-    root.previewTemp = clampTemp(t)
-    root.pendingPreview = root.previewTemp
-    if (!previewTimer.running) previewTimer.start()
-  }
-
-  Timer {
-    id: previewTimer
-    interval: 60
-    onTriggered: {
-      if (root.pendingPreview < 0) return
-      Quickshell.execDetached(["hyprctl", "hyprsunset", "temperature", String(root.pendingPreview)])
-      root.pendingPreview = -1
+  readonly property string statusText: {
+    if (!service) return strings.t("status.noService")
+    if (cfg.schedule === "sun" && !service.location) return strings.t("status.needLocation")
+    var n = root.now
+    if (!n) return ""
+    var until = root.timeText(n.until)
+    switch (n.mode) {
+    case "paused": return strings.t("status.paused").arg(until)
+    case "forced":
+    case "scheduled":
+      if (n.on) return until ? strings.t(n.factor < 1 ? "status.fadingUntil" : "status.onUntil").arg(until) : strings.t("status.on")
+      return until ? strings.t("status.offUntil").arg(until) : strings.t("status.off")
+    default: return strings.t(n.on ? "status.on" : "status.off")
     }
   }
 
@@ -100,21 +59,60 @@ BarWidget {
     bar: root.bar
     text: "󰔎"
     dimmed: !root.isOn
-    // Catches changes made elsewhere, such as Omarchy's own menu toggle
-    onTooltipHoveredChanged: if (tooltipHovered) root.refresh()
-    tooltipText: root.isOn
-      ? strings.t("tooltip.on").arg(Commons.I18n.formatNumber(root.strength))
-      : strings.t("tooltip.off")
+    tooltipText: root.statusText + "\n" + strings.t("tooltip.hint")
     onPressed: function(mouseButton) {
-      if (mouseButton === Qt.RightButton) {
-        root.popupOpen = !root.popupOpen
-        if (root.popupOpen) root.refresh()
-      } else root.toggle()
+      if (!root.service) return
+      if (mouseButton === Qt.RightButton) root.popupOpen = !root.popupOpen
+      else root.service.toggle()
     }
-    // Scroll up for stronger (warmer), down for milder
+    // Scroll up for warmer, down for milder
     onWheelMoved: function(delta) {
-      root.save(root.strength + (delta > 0 ? -100 : 100))
+      if (root.service) root.service.setStrength(root.clampTemp(root.cfg.strength + (delta > 0 ? -100 : 100)))
     }
+  }
+
+  // ---------- Card ----------
+
+  component Label: Text {
+    textFormat: Text.PlainText
+    color: Commons.Color.popups.text
+    font.family: Style.font.family
+    font.pixelSize: Style.font.body
+  }
+
+  component Caption: Label {
+    color: Commons.Color.muted
+    font.pixelSize: Style.font.caption
+  }
+
+  component Row2: Item {
+    default property alias content: holder.data
+    property alias label: leftText.text
+    property alias value: rightText.text
+    width: parent ? parent.width : 0
+    height: Math.max(leftText.implicitHeight, holder.childrenRect.height, rightText.implicitHeight)
+    Label { id: leftText; anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter }
+    Label { id: rightText; anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; font.bold: true }
+    Item { id: holder; anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; width: childrenRect.width; height: childrenRect.height }
+  }
+
+  // ‹ 21:00 › in 15-minute steps; scroll works too.
+  component TimeStepper: Row {
+    id: stepper
+    property string value: "21:00"
+    signal stepped(string value)
+    spacing: Style.space(2)
+    function step(by) { stepper.stepped(Model.formatHM(Model.parseHM(stepper.value) + by)) }
+    Button { text: "‹"; foreground: Commons.Color.popups.text; onClicked: stepper.step(-15) }
+    Label {
+      anchors.verticalCenter: parent.verticalCenter
+      text: stepper.value
+      font.bold: true
+      width: Style.space(44)
+      horizontalAlignment: Text.AlignHCenter
+      WheelHandler { onWheel: function(e) { stepper.step(e.angleDelta.y > 0 ? 15 : -15) } }
+    }
+    Button { text: "›"; foreground: Commons.Color.popups.text; onClicked: stepper.step(15) }
   }
 
   PopupCard {
@@ -122,8 +120,8 @@ BarWidget {
     anchorItem: root
     bar: root.bar
     owner: root
-    open: root.popupOpen
-    contentWidth: popup.fittedContentWidth(Style.space(260))
+    open: root.popupOpen && root.service !== null
+    contentWidth: popup.fittedContentWidth(Style.space(300))
     contentHeight: popup.fittedContentHeight(column.implicitHeight)
 
     Column {
@@ -131,20 +129,19 @@ BarWidget {
       width: parent.width
       spacing: Style.space(10)
 
+      // Title, status, and the on/off switch
       Item {
         width: parent.width
-        height: Math.max(titleText.implicitHeight, onSwitch.implicitHeight)
+        height: Math.max(titleColumn.implicitHeight, onSwitch.implicitHeight)
 
-        Text {
-          id: titleText
+        Column {
+          id: titleColumn
           anchors.left: parent.left
+          anchors.right: onSwitch.left
           anchors.verticalCenter: parent.verticalCenter
-          textFormat: Text.PlainText
-          text: strings.t("title")
-          color: Commons.Color.popups.text
-          font.family: Style.font.family
-          font.pixelSize: Style.font.subtitle
-          font.bold: true
+          spacing: Style.space(2)
+          Label { text: strings.t("title"); font.pixelSize: Style.font.subtitle; font.bold: true }
+          Caption { width: parent.width; text: root.statusText; elide: Text.ElideRight }
         }
 
         ToggleSwitch {
@@ -153,75 +150,134 @@ BarWidget {
           anchors.verticalCenter: parent.verticalCenter
           checked: root.isOn
           foreground: Commons.Color.popups.text
-          onToggled: root.setOn(!root.isOn)
+          onToggled: if (root.service) root.service.toggle()
         }
       }
 
-      Item {
-        width: parent.width
-        height: strengthLabel.implicitHeight
+      PanelSeparator { width: parent.width; foreground: Commons.Color.popups.text }
 
-        Text {
-          id: strengthLabel
-          anchors.left: parent.left
-          textFormat: Text.PlainText
-          text: strings.t("strength")
-          color: Commons.Color.popups.text
-          font.family: Style.font.family
-          font.pixelSize: Style.font.body
-        }
-
-        Text {
-          anchors.right: parent.right
-          textFormat: Text.PlainText
-          text: strings.t("kelvin").arg(Commons.I18n.formatNumber(root.previewTemp > 0 ? root.previewTemp : root.strength))
-          color: Commons.Color.popups.text
-          font.family: Style.font.family
-          font.pixelSize: Style.font.body
-          font.bold: true
-        }
+      // Warmth: right is warmer
+      Row2 {
+        label: strings.t("warmth")
+        value: strings.t("kelvin").arg(Commons.I18n.formatNumber(root.dragTemp > 0 ? root.dragTemp : root.cfg.strength))
       }
-
-      // Right is stronger: the slider runs in steps of 100K from mild to warm.
       PanelSlider {
-        id: slider
         width: parent.width
         bar: root.bar
         minimum: 0
-        maximum: (root.maxTemp - root.minTemp) / 100
+        maximum: (Model.MAX_TEMP - Model.MIN_TEMP) / 100
         step: 1
         integer: true
-        value: (root.maxTemp - root.strength) / 100
-        onMoved: function(v) { root.preview(root.maxTemp - v * 100) }
+        value: (Model.MAX_TEMP - root.cfg.strength) / 100
+        onMoved: function(v) {
+          root.dragTemp = Model.MAX_TEMP - v * 100
+          root.service.preview(root.dragTemp, root.cfg.dim)
+        }
         onReleased: function(v) {
-          previewTimer.stop()
-          root.pendingPreview = -1
-          root.previewTemp = -1
-          root.save(root.maxTemp - v * 100)
+          root.dragTemp = -1
+          root.service.setStrength(Model.MAX_TEMP - v * 100)
         }
       }
 
-      Item {
+      // Brightness at night, through hyprsunset's gamma
+      Row2 {
+        label: strings.t("brightness")
+        value: strings.t("percent").arg(Commons.I18n.formatNumber(root.dragDim > 0 ? root.dragDim : root.cfg.dim))
+      }
+      PanelSlider {
         width: parent.width
-        height: mildText.implicitHeight
-
-        Text {
-          id: mildText
-          anchors.left: parent.left
-          textFormat: Text.PlainText
-          text: strings.t("mild")
-          color: Commons.Color.muted
-          font.family: Style.font.family
-          font.pixelSize: Style.font.caption
+        bar: root.bar
+        minimum: Model.MIN_DIM / 5
+        maximum: 20
+        step: 1
+        integer: true
+        value: root.cfg.dim / 5
+        onMoved: function(v) {
+          root.dragDim = v * 5
+          root.service.preview(root.cfg.strength, root.dragDim)
         }
+        onReleased: function(v) {
+          root.dragDim = -1
+          root.service.setDim(v * 5)
+        }
+      }
 
-        Text {
-          anchors.right: parent.right
-          textFormat: Text.PlainText
-          text: strings.t("strong")
-          color: Commons.Color.muted
-          font.family: Style.font.family
-          font.pixelSize: Style.font.caption
+      PanelSeparator { width: parent.width; foreground: Commons.Color.popups.text }
+
+      // Schedule
+      Label { text: strings.t("schedule") }
+      ButtonGroup {
+        width: parent.width
+        foreground: Commons.Color.popups.text
+        options: [
+          { value: "off", label: strings.t("schedule.off") },
+          { value: "times", label: strings.t("schedule.times") },
+          { value: "sun", label: strings.t("schedule.sun") }
+        ]
+        value: root.cfg.schedule
+        onChanged: function(v) { root.service.setSchedule(v) }
+      }
+
+      Row2 {
+        visible: root.cfg.schedule === "times"
+        label: strings.t("from")
+        TimeStepper {
+          value: root.cfg.start
+          onStepped: function(v) { root.service.setTimes(v, root.cfg.end) }
+        }
+      }
+      Row2 {
+        visible: root.cfg.schedule === "times"
+        label: strings.t("to")
+        TimeStepper {
+          value: root.cfg.end
+          onStepped: function(v) { root.service.setTimes(root.cfg.start, v) }
+        }
+      }
+
+      Caption {
+        visible: root.cfg.schedule === "sun"
+        width: parent.width
+        wrapMode: Text.WordWrap
+        text: {
+          var s = root.service ? root.service.sun : null
+          if (!s) return strings.t("sun.needLocation")
+          var place = root.service.locationName
+          var times = strings.t("sun.times")
+            .arg(typeof s.sunset === "number" ? root.timeText(s.sunset) : "–")
+            .arg(typeof s.sunrise === "number" ? root.timeText(s.sunrise) : "–")
+          return place ? strings.t("sun.at").arg(times).arg(place) : times
+        }
+      }
+
+      Row2 {
+        visible: root.cfg.schedule !== "off"
+        label: strings.t("fade")
+        ButtonGroup {
+          foreground: Commons.Color.popups.text
+          options: [
+            { value: "0", label: strings.t("fade.off") },
+            { value: "15", label: strings.t("minutes").arg(Commons.I18n.formatNumber(15)) },
+            { value: "30", label: strings.t("minutes").arg(Commons.I18n.formatNumber(30)) },
+            { value: "60", label: strings.t("minutes").arg(Commons.I18n.formatNumber(60)) }
+          ]
+          value: String(root.cfg.fade)
+          onChanged: function(v) { root.service.setFade(parseInt(v, 10)) }
+        }
+      }
+
+      // Pause tonight, or go back to the schedule
+      Button {
+        visible: root.cfg.schedule !== "off" && root.now !== null
+          && (root.now.mode === "paused" || root.now.mode === "forced" || root.now.night)
+        width: parent.width
+        bordered: true
+        foreground: Commons.Color.popups.text
+        text: root.now && (root.now.mode === "paused" || root.now.mode === "forced")
+          ? strings.t("resume") : strings.t("pause")
+        onClicked: {
+          if (root.now.mode === "paused" || root.now.mode === "forced") root.service.resume()
+          else root.service.pause()
         }
       }
     }
